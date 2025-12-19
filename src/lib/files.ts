@@ -1,3 +1,5 @@
+import { signal, type Signal } from 'refui/signal'
+
 export type TrackSource =
   | { kind: 'handle'; handle: FileSystemFileHandle }
   | { kind: 'file'; file: File }
@@ -12,6 +14,9 @@ export type Track = {
   lastModified: number
   source: TrackSource
   duration?: number
+  sampleRate: Signal<number | undefined>
+  bitDepth: Signal<number | undefined>
+  channels: Signal<number | undefined>
 }
 
 const AUDIO_EXTENSIONS = new Set([
@@ -81,6 +86,9 @@ async function collectFromDirectory(
       size: file.size,
       lastModified: file.lastModified,
       source: { kind: 'handle', handle },
+      sampleRate: signal(undefined),
+      bitDepth: signal(undefined),
+      channels: signal(undefined),
     })
   }
 }
@@ -112,6 +120,9 @@ export async function tracksFromFileList(fileList: FileList): Promise<Track[]> {
       size: file.size,
       lastModified: file.lastModified,
       source: { kind: 'file', file },
+      sampleRate: signal(undefined),
+      bitDepth: signal(undefined),
+      channels: signal(undefined),
     })
   }
   tracks.sort((a, b) => a.path.localeCompare(b.path))
@@ -122,4 +133,3 @@ export async function fileFromTrack(track: Track): Promise<File> {
   if (track.source.kind === 'file') return track.source.file
   return track.source.handle.getFile()
 }
-

@@ -1,12 +1,14 @@
 import { For, If } from 'refui'
-import { computed, createDefer, onCondition, onDispose, signal, useEffect, watch } from 'refui/signal'
+import { computed, createDefer, derivedExtract, onCondition, onDispose, signal, useEffect, watch } from 'refui/signal'
 import { clamp, formatTime } from './lib/format'
 import { fileFromTrack, tracksFromDirectoryHandle, tracksFromFileList, type Track } from './lib/files'
+import { extractMetadata } from './lib/metadata'
 
 type RepeatMode = 'off' | 'one' | 'all'
 
 export default function App() {
   const audioEl = signal<HTMLAudioElement | null>(null)
+  const canvasEl = signal<HTMLCanvasElement | null>(null)
   const listEl = signal<HTMLDivElement | null>(null)
   const currentUrl = signal<string | null>(null)
 
@@ -74,8 +76,10 @@ export default function App() {
 
   const currentTrack = computed(() => {
     const id = currentId.value
+    // Access tracks unconditionally to ensure tracking
+    const list = tracks.value
     if (!id) return null
-    return tracks.value.find((t) => t.id === id) ?? null
+    return list.find((t) => t.id === id) ?? null
   })
 
   const currentIndex = computed(() => {
@@ -86,13 +90,47 @@ export default function App() {
 
   const repeatLabel = computed(() => {
     switch (repeat.value) {
-      case 'off':
-        return 'REP:OFF'
-      case 'one':
-        return 'REP:ONE'
-      case 'all':
-        return 'REP:ALL'
+      case 'off': return 'OFF'
+      case 'one': return 'ONE'
+      case 'all': return 'ALL'
     }
+  })
+
+  const {
+    ext,
+    size,
+    sampleRate,
+    bitDepth,
+    channels
+  } = derivedExtract(currentTrack, 'ext', 'size', 'sampleRate', 'bitDepth', 'channels')
+
+  const fileInfo = computed(() => {
+    // If we don't have a real track, these will be undefined
+    const e = ext.value
+    const s = size.value
+    
+    // Check metadata signals
+    const sr = sampleRate.value
+    const bd = bitDepth.value
+    const ch = channels.value
+
+    if (!e || s === undefined) return 'READY'
+    
+    const parts = [
+      e.toUpperCase(),
+      `${(s / 1024 / 1024).toFixed(2)} MB`
+    ]
+    
+    if (sr) {
+      parts.push(`${sr / 1000}kHz`)
+    }
+    if (bd) {
+      parts.push(`${bd}bit`)
+    }
+    if (ch) {
+      parts.push(ch === 1 ? 'Mono' : 'Stereo')
+    }
+    return parts.join(' • ')
   })
 
   function revokeCurrentUrl() {
@@ -101,7 +139,6 @@ export default function App() {
     currentUrl.value = null
   }
 
-  // Cleanup object URL on unmount.
   onDispose(() => revokeCurrentUrl())
 
   async function setSourceToTrack(track: Track) {
@@ -117,6 +154,16 @@ export default function App() {
       el.src = url
       el.currentTime = 0
       currentTime.value = 0
+
+      // Extract metadata if not already present
+      if (track.sampleRate.value === undefined) {
+        const meta = await extractMetadata(file)
+        if (meta.sampleRate) {
+          track.sampleRate.value = meta.sampleRate
+          track.bitDepth.value = meta.bitDepth
+          track.channels.value = meta.channels
+        }
+      }
     } catch (e) {
       error.value = e instanceof Error ? e.message : String(e)
     }
@@ -250,7 +297,7 @@ export default function App() {
   async function chooseFolder() {
     error.value = null
     if (!window.showDirectoryPicker) {
-      error.value = 'Your browser does not support folder picking here. Use the fallback folder input.'
+      error.value = 'Browser does not support folder picking. Use the fallback.'
       return
     }
     loadBusy.value = true
@@ -299,7 +346,7 @@ export default function App() {
     currentTime.value = value
   }
 
-  // Wire up audio events and cleanup.
+  // Audio setup
   useEffect(() => {
     const el = audioEl.value
     if (!el) return
@@ -310,9 +357,7 @@ export default function App() {
     }
     const onPlay = () => { isPlaying.value = true }
     const onPause = () => { isPlaying.value = false }
-    const onLoaded = () => {
-      duration.value = Number.isFinite(el.duration) ? el.duration : 0
-    }
+    const onLoaded = () => { duration.value = Number.isFinite(el.duration) ? el.duration : 0 }
     const onEnded = async () => {
       if (repeat.value === 'one') {
         el.currentTime = 0
@@ -323,7 +368,6 @@ export default function App() {
         await next()
         return
       }
-      // Repeat off: do not auto-advance.
       isPlaying.value = false
     }
 
@@ -342,7 +386,94 @@ export default function App() {
     }
   })
 
-  // Debounced seeks from the progress bar.
+  // Visualizer Logic
+  useEffect(() => {
+    const audio = audioEl.value
+    const canvas = canvasEl.value
+    if (!audio || !canvas) return
+
+    let ctx: AudioContext | null = null
+    let analyser: AnalyserNode | null = null
+    let source: MediaElementAudioSourceNode | null = null
+    let animationId: number
+    let isActive = true
+
+    const initAudio = () => {
+      if (ctx) return
+      try {
+        const CtxClass = window.AudioContext || (window as any).webkitAudioContext
+        ctx = new CtxClass()
+        analyser = ctx.createAnalyser()
+        analyser.fftSize = 1024
+        analyser.smoothingTimeConstant = 0.8
+        
+        source = ctx.createMediaElementSource(audio)
+        source.connect(analyser)
+        analyser.connect(ctx.destination)
+      } catch (e) {
+        console.warn('AudioContext init failed', e)
+      }
+    }
+
+    const renderFrame = () => {
+      if (!isActive) return
+      animationId = requestAnimationFrame(renderFrame)
+      
+      const width = canvas.width
+      const height = canvas.height
+      const canvasCtx = canvas.getContext('2d')
+      
+      if (!canvasCtx) return
+      
+      canvasCtx.clearRect(0, 0, width, height)
+
+      if (!analyser || !isPlaying.value) return
+
+      const bufferLength = analyser.frequencyBinCount
+      const dataArray = new Uint8Array(bufferLength)
+      analyser.getByteFrequencyData(dataArray)
+
+      // Draw bars - slice even further to focus on 0-8kHz range
+      const slice = Math.floor(bufferLength * 0.35)
+
+      // Gradient
+      const gradient = canvasCtx.createLinearGradient(0, height, 0, 0)
+      gradient.addColorStop(0, '#22d3ee') // Cyan
+      gradient.addColorStop(1, '#a3e635') // Lime
+      
+      canvasCtx.fillStyle = gradient
+
+      for (let i = 0; i < slice; i++) {
+        const v = dataArray[i]
+        const p = v / 255
+        const barHeight = p * height * 0.9
+
+        const rX = (i * (width / slice)) 
+        const rW = (width / slice) - 1
+
+        if (barHeight > 0) {
+          canvasCtx.fillRect(rX, height - barHeight, Math.max(1, rW), barHeight)
+        }
+      }
+    }
+
+    const onPlay = () => {
+      if (!ctx) initAudio()
+      if (ctx?.state === 'suspended') ctx.resume()
+    }
+
+    audio.addEventListener('play', onPlay)
+    renderFrame()
+
+    return () => {
+      isActive = false
+      audio.removeEventListener('play', onPlay)
+      cancelAnimationFrame(animationId)
+      // We generally don't close the context here to avoid breaking the audio element source connection state
+      // if the component remounts rapidly.
+    }
+  })
+
   watch(() => {
     const el = audioEl.value
     const t = debouncedSeek.value
@@ -350,7 +481,7 @@ export default function App() {
     seekTo(t)
   })
 
-  // Keyboard shortcuts (space, arrows, S, R).
+  // Keyboard Shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
@@ -379,15 +510,15 @@ export default function App() {
         <div class="brand">
           <div class="logo" />
           <div>
-            <div class="title">Local Music Player</div>
-            <div class="subtitle">rEFui + Files API</div>
+            <div class="title">NEON PLAYER</div>
+            <div class="subtitle">local // files // audio</div>
           </div>
         </div>
 
         <div class="toolbar">
           <input
             class="input"
-            placeholder="Search title, artist, path…"
+            placeholder="Search library..."
             value={query}
             on:input={(e: Event) => { query.value = (e.target as HTMLInputElement).value }}
           />
@@ -397,8 +528,8 @@ export default function App() {
             value={sortMode}
             on:change={(e: Event) => { sortMode.value = (e.target as HTMLSelectElement).value as any }}
           >
-            <option value="path">Sort: Path</option>
-            <option value="title">Sort: Title</option>
+            <option value="path">Sort by Path</option>
+            <option value="title">Sort by Title</option>
           </select>
 
           <button class="btn ghost small" on:click={() => { recursive.value = !recursive.value }}>
@@ -408,16 +539,16 @@ export default function App() {
           <If condition={supportsDirPicker}>
             {() => (
               <button class="btn primary" disabled={loadBusy} on:click={chooseFolder}>
-                <span style="opacity: 0.9;">Choose Folder</span>
+                Load Folder
               </button>
             )}
             {() => (
-              <span class="pill">No folder picker in this browser</span>
+              <span class="pill">No FS Access</span>
             )}
           </If>
 
           <label class="btn" style="position: relative; overflow: hidden;">
-            <span style="opacity: 0.9;">Folder Input</span>
+            <span>File Input</span>
             <input
               type="file"
               multiple
@@ -436,19 +567,18 @@ export default function App() {
       <div class="content">
         <div class="panel library">
           <div class="libraryHeader">
-            <h2>Library</h2>
+            <h2>Track List</h2>
             <div style="display: flex; gap: 10px; align-items: center;">
               <span class="pill">{trackCountLabel}</span>
               <If condition={loadBusy}>
-                {() => <span class="pill">Scanning…</span>}
+                {() => <span class="pill" style="color: var(--accent);">Scanning...</span>}
               </If>
               <button
                 class="btn ghost small"
                 disabled={computed(() => !currentId.value)}
                 on:click={scrollCurrentIntoView}
-                title="Scroll the current playing track into view"
               >
-                To Playing
+                Locate Playing
               </button>
             </div>
           </div>
@@ -456,26 +586,19 @@ export default function App() {
           <div class="list" $ref={listEl}>
             <If condition={computed(() => !tracks.value.length)}>
               {() => (
-                <div style="padding: 10px;">
+                <div style="padding: 20px;">
                   <div class="notice">
-                    Pick a folder to load songs. Keyboard shortcuts: <span style="font-family: var(--mono);">Space</span> play/pause,
-                    <span style="font-family: var(--mono);"> ←/→ </span> prev/next, <span style="font-family: var(--mono);">S</span> shuffle,
-                    <span style="font-family: var(--mono);">R</span> repeat.
+                    <strong style="display: block; margin-bottom: 8px;">Welcome to Neon Player</strong>
+                    Load a folder to begin. <br/>
+                    Shortcuts: Space (Play/Pause), Arrows (Prev/Next)
                   </div>
-                  <If condition={computed(() => !supportsDirPicker.value)}>
-                    {() => (
-                      <div class="notice" style="margin-top: 10px;">
-                        Your browser doesn’t support `showDirectoryPicker` here. Use <b>Folder Input</b> to load a directory.
-                      </div>
-                    )}
-                  </If>
                 </div>
               )}
             </If>
 
             <If condition={computed(() => !!error.value)}>
               {() => (
-                <div style="padding: 10px;">
+                <div style="padding: 20px;">
                   <div class="notice error">{error}</div>
                 </div>
               )}
@@ -488,18 +611,12 @@ export default function App() {
                 const paused = isCurrentState(`${item.id}:pause`)
 
                 const idxText = computed(() => {
-                  const isPlay = playing.value
-                  const isPause = paused.value
-                  const idx = index.value
-                  if (isPlay) return '▶'
-                  if (isPause) return 'Ⅱ'
-                  return String(idx + 1)
+                  if (playing.value) return '▶'
+                  if (paused.value) return '⏸'
+                  return String(index.value + 1).padStart(2, '0')
                 })
-                const idxPlayingClass = computed(() => {
-                  const isPlay = playing.value
-                  paused.value // track paused too (avoid branch dependency holes)
-                  return isPlay
-                })
+                
+                const idxClass = computed(() => playing.value ? 'idx playing' : 'idx')
 
                 return (
                 <div
@@ -507,9 +624,8 @@ export default function App() {
                   class:active={active}
                   data-track-id={item.id}
                   on:click={() => { void playById(item.id) }}
-                  title={item.path}
                 >
-                  <div class="idx" class:playing={idxPlayingClass}>
+                  <div class={idxClass}>
                     {idxText}
                   </div>
                   <div class="meta">
@@ -527,21 +643,24 @@ export default function App() {
         <div class="panel now">
           <div class="nowHeader">
             <h2>Now Playing</h2>
-            <span class="pill">{repeatLabel}</span>
           </div>
 
           <div class="nowBody">
-            <div class={computed(() => `art${isPlaying.value ? '' : ' paused'}`)} />
+            <div class="visualizer-container">
+               <canvas $ref={canvasEl} class="visualizer" width="800" height="800" />
+            </div>
 
-            <div>
-              <div class="nowTitle">{computed(() => currentTrack.value?.title ?? 'Pick a track')}</div>
-              <div class="nowArtist">{computed(() => currentTrack.value?.artist ?? '—')}</div>
-              <div class="muted" style="font-family: var(--mono); font-size: 11px; margin-top: 6px;">
-                {computed(() => currentTrack.value?.path ?? '')}
-              </div>
+            <div class="nowInfo">
+              <div class="nowTitle">{computed(() => currentTrack.value?.title ?? 'No Track Selected')}</div>
+              <div class="nowArtist">{computed(() => currentTrack.value?.artist ?? 'Select a track to play')}</div>
+              <div class="file-info">{fileInfo}</div>
             </div>
 
             <div class="progress">
+              <div class="timeRow">
+                <span>{computed(() => formatTime(progressTime.value))}</span>
+                <span>{computed(() => formatTime(duration.value))}</span>
+              </div>
               <input
                 class="range"
                 type="range"
@@ -562,37 +681,60 @@ export default function App() {
                   seekTarget.value = next
                 }}
               />
-              <div class="timeRow">
-                <span>{computed(() => formatTime(progressTime.value))}</span>
-                <span>{computed(() => formatTime(duration.value))}</span>
-              </div>
             </div>
 
             <div class="controls">
-              <button class="iconBtn" on:click={() => { void prev() }} disabled={computed(() => !tracks.value.length)}>
-                <span style="font-family: var(--mono); font-size: 12px; opacity: 0.92;">PREV</span>
+              <button class="iconBtn" on:click={() => { void prev() }} title="Previous">
+                <svg attr:width="20" attr:height="20" attr:viewBox="0 0 24 24" attr:fill="none" attr:stroke="currentColor" attr:stroke-width="2">
+                  <path attr:d="M19 20L9 12l10-8v16zM5 19V5h2v14H5z" attr:fill="currentColor" attr:stroke="none"/>
+                </svg>
               </button>
+              
               <button
                 class={computed(() => `iconBtn${shuffle.value ? ' active' : ''}`)}
                 on:click={() => { shuffle.value = !shuffle.value }}
-                disabled={computed(() => !tracks.value.length)}
+                title="Shuffle"
               >
-                <span style="font-family: var(--mono); font-size: 12px; opacity: 0.92;">SHUF</span>
+                <svg attr:width="20" attr:height="20" attr:viewBox="0 0 24 24" attr:fill="none" attr:stroke="currentColor" attr:stroke-width="2" attr:stroke-linecap="round" attr:stroke-linejoin="round">
+                  <polyline attr:points="16 3 21 3 21 8"></polyline>
+                  <line attr:x1="4" attr:y1="20" attr:x2="21" attr:y2="3"></line>
+                  <polyline attr:points="21 16 21 21 16 21"></polyline>
+                  <line attr:x1="15" attr:y1="15" attr:x2="21" attr:y2="21"></line>
+                  <line attr:x1="4" attr:y1="4" attr:x2="9" attr:y2="9"></line>
+                </svg>
               </button>
-              <button class="iconBtn primary" on:click={() => { void togglePlay() }} disabled={computed(() => !tracks.value.length)}>
-                <span style="font-family: var(--mono); font-size: 13px;">
-                  {computed(() => (isPlaying.value ? 'PAUSE' : 'PLAY'))}
-                </span>
+              
+              <button class="iconBtn primary" on:click={() => { void togglePlay() }}>
+                 <If condition={isPlaying}>
+                   {() => (
+                     <svg attr:width="28" attr:height="28" attr:viewBox="0 0 24 24" attr:fill="currentColor"><path attr:d="M6 4h4v16H6V4zm8 0h4v16h-4V4z"/></svg>
+                   )}
+                   {() => (
+                     <svg attr:width="28" attr:height="28" attr:viewBox="0 0 24 24" attr:fill="currentColor"><path attr:d="M8 5v14l11-7z"/></svg>
+                   )}
+                 </If>
               </button>
+              
               <button
                 class={computed(() => `iconBtn${repeat.value !== 'off' ? ' active' : ''}`)}
                 on:click={cycleRepeat}
-                disabled={computed(() => !tracks.value.length)}
+                title="Repeat"
               >
-                <span style="font-family: var(--mono); font-size: 12px; opacity: 0.92;">REPT</span>
+                 <svg attr:width="20" attr:height="20" attr:viewBox="0 0 24 24" attr:fill="none" attr:stroke="currentColor" attr:stroke-width="2" attr:stroke-linecap="round" attr:stroke-linejoin="round">
+                    <path attr:d="M17 1l4 4-4 4"></path>
+                    <path attr:d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                    <path attr:d="M7 23l-4-4 4-4"></path>
+                    <path attr:d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+                 </svg>
+                 <If condition={computed(() => repeat.value !== 'off')}>
+                   {() => <div class="badge">{computed(() => repeat.value === 'one' ? '1' : 'ALL')}</div>}
+                 </If>
               </button>
-              <button class="iconBtn" on:click={() => { void next() }} disabled={computed(() => !tracks.value.length)}>
-                <span style="font-family: var(--mono); font-size: 12px; opacity: 0.92;">NEXT</span>
+              
+              <button class="iconBtn" on:click={() => { void next() }} title="Next">
+                <svg attr:width="20" attr:height="20" attr:viewBox="0 0 24 24" attr:fill="none" attr:stroke="currentColor" attr:stroke-width="2">
+                  <path attr:d="M5 4l10 8-10 8V4zM19 5v14h-2V5h2z" attr:fill="currentColor" attr:stroke="none"/>
+                </svg>
               </button>
             </div>
 
@@ -609,10 +751,9 @@ export default function App() {
                   volume.value = Number.isFinite(next) ? next : 0
                 }}
               />
-              <span class="pill">{computed(() => `${Math.round(volume01.value * 100)}%`)}</span>
             </div>
 
-            <audio $ref={audioEl} preload="metadata" volume={volume01} />
+            <audio $ref={audioEl} preload="metadata" volume={volume01} crossorigin="anonymous" />
           </div>
         </div>
       </div>
