@@ -9,15 +9,15 @@ importers:
   .:
     dependencies:
       refui:
-        specifier: link:../rEFui
-        version: link:../rEFui
+        specifier: ^0.12.7
+        version: 0.12.7
     devDependencies:
       '@types/node':
         specifier: ^24.0.0
         version: 24.10.4
       refurbish:
         specifier: ^0.1.8
-        version: 0.1.8(refui@rEFui)(rollup@4.53.5)
+        version: 0.1.8(refui@0.12.7)(rollup@4.53.5)
       typescript:
         specifier: ^5.8.3
         version: 5.9.3
@@ -346,6 +346,9 @@ packages:
     resolution: {integrity: sha512-3Ybi1tAuwAP9s0r1UQ2J4n5Y0G05bJkpUIO0/bI9MhwmD70S5aTWbXGBwxHrelT+XM1k6dM0pk+SwNkpTRN7Pg==}
     engines: {node: ^10 || ^12 || >=14}
 
+  refui@0.12.7:
+    resolution: {integrity: sha512-0NaW/skvC/lIj+3tGoWzzFI7k48U0NBEmZXwIkCUbrBWE29uYgCtYJX8zROrulfUPlhkoqZ9AHNJ78xnAPHiIQ==}
+
   refurbish@0.1.8:
     resolution: {integrity: sha512-z9jHYe5ezXZ6COxBAwd/cR9dW09cBtQMv11CTB87GS693lxUQPPu5ioTzt0SGPO6+hjucr6A5kspbZEvox+0TQ==}
     peerDependencies:
@@ -622,10 +625,12 @@ snapshots:
       picocolors: 1.1.1
       source-map-js: 1.2.1
 
-  refurbish@0.1.8(refui@rEFui)(rollup@4.53.5):
+  refui@0.12.7: {}
+
+  refurbish@0.1.8(refui@0.12.7)(rollup@4.53.5):
     dependencies:
       '@rollup/pluginutils': 5.3.0(rollup@4.53.5)
-      refui: link:../rEFui
+      refui: 0.12.7
     transitivePeerDependencies:
       - rollup
 

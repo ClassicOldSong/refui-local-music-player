@@ -9,7 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "refui": "link:../rEFui"
+    "refui": "^0.12.7"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
